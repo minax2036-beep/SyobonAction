@@ -1,8 +1,7 @@
-// build_pak.js (汎用OSSゲーム パック化スクリプト)
+// build_pak.js (docs/index.html & 動的アセット読み込み完全対応版)
 const fs = require('fs');
 const path = require('path');
 
-// 対象とする拡張子とMIMEタイプ
 const MIME_TYPES = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
@@ -18,12 +17,16 @@ const MIME_TYPES = {
   '.woff': 'font/woff',
   '.woff2': 'font/woff2',
   '.ttf': 'font/ttf',
-  '.json': 'application/json'
+  '.json': 'application/json',
+  '.txt': 'text/plain',
+  '.xml': 'application/xml',
+  '.dat': 'application/octet-stream',
+  '.map': 'application/octet-stream'
 };
 
-// 1. リポジトリ内の全ファイルを再帰的に取得
 function walkDir(dir, baseDir = dir) {
   let results = [];
+  if (!fs.existsSync(dir)) return results;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (entry.name.startsWith('.') || entry.name === 'node_modules' || entry.name === 'dist') continue;
     const fullPath = path.join(dir, entry.name);
@@ -37,48 +40,48 @@ function walkDir(dir, baseDir = dir) {
   return results;
 }
 
-const allFiles = walkDir('.');
+// 1. docs/index.html を優先して検索（なければルートや他の場所の index.html）
+let indexPath = null;
+if (fs.existsSync('docs/index.html')) {
+  indexPath = 'docs/index.html';
+} else if (fs.existsSync('index.html')) {
+  indexPath = 'index.html';
+} else {
+  const all = walkDir('.');
+  const found = all.find(f => f.relPath.toLowerCase().endsWith('index.html'));
+  if (found) indexPath = found.fullPath;
+}
 
-// 2. メインのindex.htmlを探す
-const indexEntry = allFiles.find(f => f.relPath.toLowerCase() === 'index.html')
-                || allFiles.find(f => f.relPath.toLowerCase().endsWith('index.html'));
-
-if (!indexEntry) {
+if (!indexPath) {
   console.error('Error: index.html not found.');
   process.exit(1);
 }
 
-const rootDir = path.dirname(indexEntry.fullPath);
+console.log(`Target entry: ${indexPath}`);
+const rootDir = path.dirname(indexPath);
 const gameFiles = walkDir(rootDir, rootDir);
 
-// 3. アセットのData URIマップと、CSS/JSのテキストマップを作成
+// 2. 全アセットのBase64マップとCSS/JSテキストマップを構築
 const assetMap = {};
 const textMap = {};
 
 for (const file of gameFiles) {
   const ext = path.extname(file.relPath).toLowerCase();
-  if (MIME_TYPES[ext]) {
-    const b64 = fs.readFileSync(file.fullPath).toString('base64');
-    assetMap[file.relPath] = `data:${MIME_TYPES[ext]};base64,${b64}`;
-  } else if (ext === '.js' || ext === '.css') {
+  if (ext === '.js' || ext === '.css') {
     textMap[file.relPath] = fs.readFileSync(file.fullPath, 'utf8');
+  } else if (file.relPath.toLowerCase() !== 'index.html') {
+    const mime = MIME_TYPES[ext] || 'application/octet-stream';
+    const b64 = fs.readFileSync(file.fullPath).toString('base64');
+    assetMap[file.relPath] = `data:${mime};base64,${b64}`;
   }
 }
 
-// 4. CSSとJS内のアセット参照パスをData URIに置換
+// 3. 静的文字列置換（CSS/JS内の明示的なパス）
 function replaceAssets(code) {
-  // パスが長い順（サブフォルダ付き優先）に置換
   const sortedPaths = Object.keys(assetMap).sort((a, b) => b.length - a.length);
   for (const relPath of sortedPaths) {
     const dataUri = assetMap[relPath];
-    const fileName = path.basename(relPath);
-    // "./img/a.png", "img/a.png", "/img/a.png" 等を置換
-    const patterns = [
-      `./${relPath}`,
-      `/${relPath}`,
-      relPath
-    ];
-    for (const p of patterns) {
+    for (const p of [`./${relPath}`, `/${relPath}`, relPath]) {
       code = code.split(`"${p}"`).join(`"${dataUri}"`);
       code = code.split(`'${p}'`).join(`'${dataUri}'`);
       code = code.split(`(${p})`).join(`(${dataUri})`);
@@ -91,31 +94,31 @@ for (const key of Object.keys(textMap)) {
   textMap[key] = replaceAssets(textMap[key]);
 }
 
-// 5. HTMLの読み込みと、CSS/JSのインライン展開
-let html = fs.readFileSync(indexEntry.fullPath, 'utf8');
+// 4. HTMLの読み込みと外部CSS/JSのインライン化
+let html = fs.readFileSync(indexPath, 'utf8');
 html = replaceAssets(html);
 
-// <link rel="stylesheet" href="..."> を <style>...</style> に展開
-html = html.replace(/<link[^>]+href=["']([^"']+\.css)["'][^>]*>/gi, (match, href) => {
+html = html.replace(/<link[^>]+href=["']([^"']+\.css(?:\?[^"']*)?)["'][^>]*>/gi, (match, href) => {
   const cleanHref = href.replace(/^\.?\//, '').split('?')[0];
-  if (textMap[cleanHref]) {
-    return `<style>\n${textMap[cleanHref]}\n</style>`;
-  }
-  return match;
+  return textMap[cleanHref] ? `<style>\n${textMap[cleanHref]}\n</style>` : match;
 });
 
-// <script src="..."></script> を <script>...</script> に展開
-html = html.replace(/<script[^>]+src=["']([^"']+\.js)["'][^>]*><\/script>/gi, (match, src) => {
+html = html.replace(/<script[^>]+src=["']([^"']+\.js(?:\?[^"']*)?)["'][^>]*><\/script>/gi, (match, src) => {
   const cleanSrc = src.replace(/^\.?\//, '').split('?')[0];
-  if (textMap[cleanSrc]) {
-    return `<script>\n${textMap[cleanSrc]}\n</script>`;
-  }
-  return match;
+  return textMap[cleanSrc] ? `<script>\n${textMap[cleanSrc]}\n</script>` : match;
 });
 
-// 6. data: URL環境用の安全シム（localStorage / cookie / fetchの保護）を先頭に注入
-const envShim = `<script>
+// 5. 動的パス解決（Image, Audio, fetch, XHR）＆ストレージ保護シムを注入
+const runtimeShim = `<script>
 (function() {
+  const ASSETS = ${JSON.stringify(assetMap)};
+  function resolveAsset(url) {
+    if (typeof url !== 'string' || url.startsWith('data:') || url.startsWith('blob:') || url.startsWith('http')) return url;
+    const clean = url.replace(/^\\.?\\//, '').split('?')[0];
+    return ASSETS[clean] || url;
+  }
+
+  // localStorage / sessionStorage 保護
   const _mem = {};
   const safeStore = {
     getItem: k => Object.prototype.hasOwnProperty.call(_mem, k) ? _mem[k] : null,
@@ -123,21 +126,55 @@ const envShim = `<script>
     removeItem: k => { delete _mem[k]; },
     clear: () => { for (const k in _mem) delete _mem[k]; }
   };
-  try { window.localStorage.getItem('test'); } catch (e) {
-    Object.defineProperty(window, 'localStorage', { value: safeStore });
+  try { window.localStorage.getItem('t'); } catch (e) { Object.defineProperty(window, 'localStorage', { value: safeStore }); }
+  try { window.sessionStorage.getItem('t'); } catch (e) { Object.defineProperty(window, 'sessionStorage', { value: safeStore }); }
+
+  // Image.src の動的フック
+  const imgDesc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
+  if (imgDesc && imgDesc.set) {
+    Object.defineProperty(HTMLImageElement.prototype, 'src', {
+      set(val) { imgDesc.set.call(this, resolveAsset(val)); },
+      get() { return imgDesc.get.call(this); }
+    });
   }
-  try { window.sessionStorage.getItem('test'); } catch (e) {
-    Object.defineProperty(window, 'sessionStorage', { value: safeStore });
+
+  // Audio / HTMLMediaElement.src の動的フック
+  const mediaDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+  if (mediaDesc && mediaDesc.set) {
+    Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+      set(val) { mediaDesc.set.call(this, resolveAsset(val)); },
+      get() { return mediaDesc.get.call(this); }
+    });
   }
+  const OrigAudio = window.Audio;
+  window.Audio = function(src) { return new OrigAudio(src ? resolveAsset(src) : undefined); };
+
+  // fetch の動的フック（ステージJSON等の読み込み用）
+  const origFetch = window.fetch;
+  window.fetch = function(input, init) {
+    if (typeof input === 'string') input = resolveAsset(input);
+    return origFetch.call(this, input, init);
+  };
+
+  // XMLHttpRequest の動的フック
+  const origOpen = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function(method, url, ...rest) {
+    return origOpen.call(this, method, resolveAsset(url), ...rest);
+  };
 })();
 </script>`;
 
-html = html.replace(/<head[^>]*>/i, match => `${match}\n${envShim}`);
+if (/<head[^>]*>/i.test(html)) {
+  html = html.replace(/<head[^>]*>/i, match => `${match}\n${runtimeShim}`);
+} else {
+  html = runtimeShim + '\n' + html;
+}
 
-// 7. 出力（リポジトリ名またはゲーム名をファイル名にする）
+// 6. 出力
 const repoName = (process.env.GITHUB_REPOSITORY || 'game').split('/').pop().toLowerCase();
 const outName = `${repoName}.pak.mod`;
 
 fs.mkdirSync('dist', { recursive: true });
 fs.writeFileSync(path.join('dist', outName), html, 'utf8');
-console.log(`Successfully built dist/${outName} (${Buffer.byteLength(html, 'utf8')} bytes)`);
+console.log(`Successfully built dist/${outName} from ${rootDir}/ (${Buffer.byteLength(html, 'utf8')} bytes)`);
+
